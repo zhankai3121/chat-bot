@@ -1,0 +1,63 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-dentflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-CHANGE_ME_STRONG_DB_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-dentflow}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-dentflow}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-dentflow}:${POSTGRES_PASSWORD:-CHANGE_ME_STRONG_DB_PASSWORD}@db:5432/${POSTGRES_DB:-dentflow}
+      SECRET_KEY: ${SECRET_KEY:-CHANGE_ME_IN_ENV}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8090,http://127.0.0.1:8090}
+      DEMO_MODE: ${DEMO_MODE:-false}
+      INIT_ADMIN_PASSWORD: ${INIT_ADMIN_PASSWORD:-}
+      INIT_EDITOR_PASSWORD: ${INIT_EDITOR_PASSWORD:-}
+      INIT_AGENT_PASSWORD: ${INIT_AGENT_PASSWORD:-}
+
+  web:
+    build: ./frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "${APP_PORT:-8090}:80"
+
+  # 模式 A：綁定你自己的 Cloudflare 網域（需於 .env 填入 CF_TUNNEL_TOKEN，並在 CF 後台將服務指向 http://web:80）
+  # 啟動指令：docker compose --profile tunnel up -d
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    profiles: ["tunnel"]
+    depends_on:
+      - web
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CF_TUNNEL_TOKEN:-}
+
+  # 模式 B：免 Token 快速產生臨時公開 HTTPS 網址（適合立即線上展示給診所看）
+  # 啟動指令：docker compose --profile quick-tunnel up -d
+  cloudflared-quick:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    profiles: ["quick-tunnel"]
+    depends_on:
+      - web
+    command: tunnel --no-autoupdate --url http://web:80
+
+volumes:
+  pg_data:
