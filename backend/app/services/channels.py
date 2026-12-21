@@ -23,6 +23,24 @@ def verify_fb_signature(body: bytes, signature_header: str, app_secret: str) -> 
     return hmac.compare_digest(expected, signature_header)
 
 
+async def fetch_line_profile_name(access_token: str, user_id: str) -> Optional[str]:
+    """Fetch LINE user's displayName via LINE Messaging API Profile endpoint."""
+    if not access_token or not user_id or user_id.startswith("sim_"):
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(
+                f"https://api.line.me/v2/bot/profile/{user_id}",
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+            if resp.status_code == 200:
+                name = (resp.json().get("displayName") or "").strip()
+                return name[:120] if name else None
+    except Exception:
+        pass
+    return None
+
+
 async def send_line_message(
     access_token: str,
     user_id: str,

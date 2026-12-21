@@ -56,6 +56,52 @@ async function getChannelSettings(db: D1Database): Promise<Record<string, string
   }
 }
 
+const NON_TEXT_LABELS: Record<string, string> = {
+  sticker: '【傳送了一張貼圖】',
+  image: '【傳送了一張圖片】',
+  video: '【傳送了一段影片】',
+  audio: '【傳送了一則語音訊息】',
+  file: '【傳送了一個檔案】',
+  location: '【傳送了位置資訊】',
+}
+
+function buildNonTextFriendlyReply(mediaType: string): string {
+  if (mediaType === 'sticker') {
+    return (
+      '收到您的貼圖了！😊\n' +
+      '我目前主要是透過文字為您查詢醫師排班、診療費用、衛教須知或協助登記預約。\n' +
+      '請問今天有什麼我可以幫忙的嗎？'
+    )
+  }
+  if (mediaType === 'image' || mediaType === 'video') {
+    return (
+      '您好，目前智能客服尚無法直接辨識圖片或影片內容（若涉及口腔患部照片，也建議由醫師與護理人員親自確認會更安全喔！）。\n' +
+      '請以文字簡述您的問題，或直接輸入「找櫃檯」由診所專人為您服務。'
+    )
+  }
+  return (
+    '您好，目前智能客服僅支援文字訊息查詢（暫無法讀取語音、檔案或位置訊息）。\n' +
+    '請以文字輸入您的問題，或輸入「找櫃檯」由診所專人協助您！'
+  )
+}
+
+async function fetchLineProfileName(accessToken: string, userId: string): Promise<string | null> {
+  if (!accessToken || !userId || userId.startsWith('sim_')) return null
+  try {
+    const r = await fetch(`https://api.line.me/v2/bot/profile/${encodeURIComponent(userId)}`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    })
+    if (r.ok) {
+      const data = (await r.json()) as { displayName?: string }
+      const name = (data.displayName || '').trim()
+      return name ? name.slice(0, 120) : null
+    }
+  } catch {
+    // gracefully fall back on timeout/network errors
+  }
+  return null
+}
+
 async function sendLineMessage(accessToken: string, userId: string, text: string, replyToken?: string | null) {
   if (!accessToken) return { status: 'skipped', reason: 'LINE Token 未設定' }
   const headers = { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' }
@@ -131,6 +177,7 @@ async function processInbound(
   patientName: string,
   content: string,
   replyToken?: string | null,
+  mediaType?: string | null,
 ) {
   const now = new Date().toISOString()
   let conv = await db
@@ -138,32 +185,53 @@ async function processInbound(
     .bind(channel, externalUserId)
     .first<Record<string, unknown>>()
 
+  const chCfg = await getChannelSettings(db)
+  let resolvedName = conv ? String(conv.patient_name || '') : patientName || '訪客病患'
+  const needsProfileLookup =
+    channel === 'line' &&
+    !externalUserId.startsWith('sim_') &&
+    (!conv || resolvedName === '訪客病患' || resolvedName.startsWith('LINE 病患'))
+  if (needsProfileLookup) {
+    const fetched = await fetchLineProfileName(chCfg.line_channel_access_token || '', externalUserId)
+    if (fetched) resolvedName = fetched
+  }
+
   if (!conv) {
+    const initPreview = mediaType ? NON_TEXT_LABELS[mediaType] || `【傳送了 ${mediaType} 訊息】` : content
     const res = await db
       .prepare(
         'INSERT INTO conversations (channel, external_user_id, patient_name, status, priority, handoff_reason, unread_count, intake_state, last_message_preview, last_message_at, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)',
       )
-      .bind(channel, externalUserId, patientName || '訪客病患', 'ai_active', 'normal', '', '{}', content.slice(0, 200), now, now)
+      .bind(channel, externalUserId, resolvedName, 'ai_active', 'normal', '', '{}', initPreview.slice(0, 200), now, now)
       .run()
     conv = await db.prepare('SELECT * FROM conversations WHERE id = ?').bind(res.meta.last_row_id).first<Record<string, unknown>>()
-  } else if (conv.status === 'resolved') {
-    await db
-      .prepare("UPDATE conversations SET status = 'ai_active', priority = 'normal', handoff_reason = '', assigned_agent_id = NULL, assigned_agent_name = NULL WHERE id = ?")
-      .bind(conv.id)
-      .run()
-    conv.status = 'ai_active'
+  } else {
+    if (resolvedName && resolvedName !== conv.patient_name && (conv.patient_name === '訪客病患' || String(conv.patient_name || '').startsWith('LINE 病患'))) {
+      await db.prepare('UPDATE conversations SET patient_name = ? WHERE id = ?').bind(resolvedName, conv.id).run()
+      conv.patient_name = resolvedName
+    }
+    if (conv.status === 'resolved') {
+      await db
+        .prepare("UPDATE conversations SET status = 'ai_active', priority = 'normal', handoff_reason = '', assigned_agent_id = NULL, assigned_agent_name = NULL WHERE id = ?")
+        .bind(conv.id)
+        .run()
+      conv.status = 'ai_active'
+    }
   }
 
   const convId = Number(conv!.id)
-  const pName = String(conv!.patient_name || patientName || '訪客病患')
+  const pName = String(conv!.patient_name || resolvedName || '訪客病患')
+  const displayContent = mediaType ? NON_TEXT_LABELS[mediaType] || `【傳送了 ${mediaType} 訊息】` : content
+  const pMsgMeta: Record<string, unknown> = { channel }
+  if (mediaType) pMsgMeta.media_type = mediaType
   const pMsgRes = await db
     .prepare('INSERT INTO messages (conversation_id, sender_type, sender_name, content, meta, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-    .bind(convId, 'patient', pName, content, JSON.stringify({ channel }), now)
+    .bind(convId, 'patient', pName, displayContent, JSON.stringify(pMsgMeta), now)
     .run()
 
   await db
     .prepare('UPDATE conversations SET last_message_preview = ?, last_message_at = ?, unread_count = unread_count + 1 WHERE id = ?')
-    .bind(content.slice(0, 200), now, convId)
+    .bind(displayContent.slice(0, 200), now, convId)
     .run()
 
   const patientMsg = await db.prepare('SELECT * FROM messages WHERE id = ?').bind(pMsgRes.meta.last_row_id).first<Record<string, unknown>>()
@@ -172,6 +240,34 @@ async function processInbound(
   if (conv!.status === 'needs_human' || conv!.status === 'human_active') {
     const fresh = await db.prepare('SELECT * FROM conversations WHERE id = ?').bind(convId).first<Record<string, unknown>>()
     return { conversation: serializeConv(fresh!), patient_message: serializeMsg(patientMsg!), ai_message: null, ai_muted: true }
+  }
+
+  // Friendly plain-text prompt for stickers, images, videos, audio, files, or location
+  if (mediaType) {
+    const friendlyText = buildNonTextFriendlyReply(mediaType)
+    const afterNow = new Date().toISOString()
+    const aiMsgRes = await db
+      .prepare('INSERT INTO messages (conversation_id, sender_type, sender_name, content, meta, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .bind(convId, 'ai', '沐晴 AI 助理', friendlyText, JSON.stringify({ sources: ['非文字訊息友善引導'], media_type: mediaType }), afterNow)
+      .run()
+    await db
+      .prepare('UPDATE conversations SET last_message_preview = ?, last_message_at = ?, unread_count = 0 WHERE id = ?')
+      .bind(friendlyText.slice(0, 200), afterNow, convId)
+      .run()
+    if (channel === 'line' && replyToken) {
+      await sendLineMessage(chCfg.line_channel_access_token || '', externalUserId, friendlyText, replyToken)
+    } else if (channel === 'facebook' && !externalUserId.startsWith('sim_')) {
+      await sendFbMessage(chCfg.fb_page_access_token || '', externalUserId, friendlyText)
+    }
+    const freshConv = await db.prepare('SELECT * FROM conversations WHERE id = ?').bind(convId).first<Record<string, unknown>>()
+    const aiMsg = await db.prepare('SELECT * FROM messages WHERE id = ?').bind(aiMsgRes.meta.last_row_id).first<Record<string, unknown>>()
+    return {
+      conversation: serializeConv(freshConv!),
+      patient_message: serializeMsg(patientMsg!),
+      ai_message: serializeMsg(aiMsg!),
+      ai_muted: false,
+      appointment_created: null,
+    }
   }
 
   const aiRes = await generateAIReply(
@@ -223,7 +319,6 @@ async function processInbound(
     .bind(aiRes.reply_text.slice(0, 200), afterNow, aiRes.should_handoff ? 1 : 0, convId)
     .run()
 
-  const chCfg = await getChannelSettings(db)
   if (channel === 'line' && replyToken) {
     await sendLineMessage(chCfg.line_channel_access_token || '', externalUserId, aiRes.reply_text, replyToken)
   } else if (channel === 'facebook' && !externalUserId.startsWith('sim_')) {
@@ -269,10 +364,17 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       for (const ev of body.events || []) {
         const msg = ev.message as Record<string, string> | undefined
         const src = ev.source as Record<string, string> | undefined
-        if (ev.type === 'message' && msg?.type === 'text' && msg.text?.trim()) {
+        if (ev.type === 'message' && msg) {
           const uid = src?.userId || 'unknown_line_user'
-          await processInbound(db, 'line', uid, `LINE 病患 (${uid.slice(-4)})`, msg.text.trim(), String(ev.replyToken || ''))
-          processed++
+          const fallbackName = `LINE 病患 (${uid.slice(-4)})`
+          const replyTok = String(ev.replyToken || '')
+          if (msg.type === 'text' && msg.text?.trim()) {
+            await processInbound(db, 'line', uid, fallbackName, msg.text.trim(), replyTok)
+            processed++
+          } else if (['sticker', 'image', 'video', 'audio', 'file', 'location'].includes(msg.type || '')) {
+            await processInbound(db, 'line', uid, fallbackName, '', replyTok, msg.type)
+            processed++
+          }
         }
       }
       return json({ ok: true, processed })
@@ -300,11 +402,22 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       let processed = 0
       for (const entry of body.entry || []) {
         for (const m of entry.messaging || []) {
-          const msg = m.message as { text?: string; is_echo?: boolean } | undefined
+          const msg = m.message as { text?: string; is_echo?: boolean; sticker_id?: number; attachments?: Array<{ type?: string }> } | undefined
           const sender = m.sender as { id?: string } | undefined
-          if (msg && !msg.is_echo && msg.text?.trim()) {
-            const sid = sender?.id || 'unknown_fb_user'
-            await processInbound(db, 'facebook', sid, `FB 訪客 (${sid.slice(-4)})`, msg.text.trim(), null)
+          if (!msg || msg.is_echo) continue
+          const sid = sender?.id || 'unknown_fb_user'
+          const fallbackName = `FB 訪客 (${sid.slice(-4)})`
+          if (msg.text?.trim()) {
+            await processInbound(db, 'facebook', sid, fallbackName, msg.text.trim(), null)
+            processed++
+          } else if (msg.attachments && msg.attachments.length > 0) {
+            const rawType = msg.attachments[0].type || 'image'
+            const media = msg.sticker_id
+              ? 'sticker'
+              : ['image', 'video', 'audio', 'file', 'location'].includes(rawType)
+                ? rawType
+                : 'image'
+            await processInbound(db, 'facebook', sid, fallbackName, '', null, media)
             processed++
           }
         }

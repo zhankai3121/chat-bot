@@ -32,18 +32,33 @@ async def line_webhook(
     events = payload.get("events", [])
     processed = 0
     for ev in events:
-        if ev.get("type") == "message" and ev.get("message", {}).get("type") == "text":
+        if ev.get("type") == "message":
+            msg = ev.get("message", {})
+            msg_type = msg.get("type", "")
             user_id = ev.get("source", {}).get("userId", "unknown_line_user")
-            text = ev["message"].get("text", "").strip()
             reply_token = ev.get("replyToken")
-            if text:
+            fallback_name = f"LINE 病患 ({user_id[-4:]})"
+            if msg_type == "text":
+                text = msg.get("text", "").strip()
+                if text:
+                    await process_inbound_message(
+                        db=db,
+                        channel="line",
+                        external_user_id=user_id,
+                        patient_name=fallback_name,
+                        content=text,
+                        reply_token=reply_token,
+                    )
+                    processed += 1
+            elif msg_type in {"sticker", "image", "video", "audio", "file", "location"}:
                 await process_inbound_message(
                     db=db,
                     channel="line",
                     external_user_id=user_id,
-                    patient_name=f"LINE 病患 ({user_id[-4:]})",
-                    content=text,
+                    patient_name=fallback_name,
+                    content="",
                     reply_token=reply_token,
+                    media_type=msg_type,
                 )
                 processed += 1
     return {"ok": True, "processed": processed}
@@ -84,16 +99,35 @@ async def facebook_webhook(
     for entry in payload.get("entry", []):
         for messaging in entry.get("messaging", []):
             msg = messaging.get("message", {})
-            if msg and not msg.get("is_echo") and msg.get("text"):
-                sender_id = messaging.get("sender", {}).get("id", "unknown_fb_user")
+            if not msg or msg.get("is_echo"):
+                continue
+            sender_id = messaging.get("sender", {}).get("id", "unknown_fb_user")
+            fallback_name = f"FB 訪客 ({sender_id[-4:]})"
+            if msg.get("text"):
                 text = msg["text"].strip()
+                if text:
+                    await process_inbound_message(
+                        db=db,
+                        channel="facebook",
+                        external_user_id=sender_id,
+                        patient_name=fallback_name,
+                        content=text,
+                        reply_token=None,
+                    )
+                    processed += 1
+            elif msg.get("attachments"):
+                att_type = msg["attachments"][0].get("type", "image")
+                media = att_type if att_type in {"image", "video", "audio", "file", "location"} else "image"
+                if msg.get("sticker_id"):
+                    media = "sticker"
                 await process_inbound_message(
                     db=db,
                     channel="facebook",
                     external_user_id=sender_id,
-                    patient_name=f"FB 訪客 ({sender_id[-4:]})",
-                    content=text,
+                    patient_name=fallback_name,
+                    content="",
                     reply_token=None,
+                    media_type=media,
                 )
                 processed += 1
     return {"ok": True, "processed": processed}

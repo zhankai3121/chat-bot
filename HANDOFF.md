@@ -1,6 +1,6 @@
 # DentFlow AI — 專案交接明細（AI / 開發者接手必讀）
 
-> **最後更新**：2026-12-07
+> **最後更新**：2026-12-21
 > **維護原則**：之後每次功能或架構改動，**必須同步更新本文件底部的「變更與交接紀錄」**，並確認「FastAPI 後端」與「Cloudflare Pages Functions 後端」兩端邏輯保持一致。
 > **資安提醒**：本文件可能進入版控，**嚴禁寫入任何真實密碼、JWT Secret、LINE/FB 金鑰或 Cloudflare API Token**（所有密鑰一律存於 `.env` 與 Cloudflare Pages Encrypted Secrets）。
 
@@ -142,6 +142,16 @@ chat-robot/
 ---
 
 ## 6. 變更與交接紀錄（Changelog）
+
+### v1.9 — 2026-12-21｜README 定位調整為跨領域智能客服與收單中台
+- **改動項目**：移除 `README.md` 中的「買斷」字眼，重新撰寫專案簡介為「降低第一線人力負載、優化顧客溝通與訂單／預約流程的跨領域智能客服中台」，並明確說明牙醫診所僅為內建示範應用之一；同步補齊近期新增之 RWD、稽核前後對照、回答邊界開關與 LINE 體驗優化說明。
+- **異動檔案**：`README.md`、`HANDOFF.md`。
+
+### v1.8 — 2026-12-16｜自動抓取 LINE 暱稱 & 貼圖／圖片／語音非文字友善提示
+- **改動項目**：
+  1. **LINE Profile API 自動抓暱稱**：首次收到真實 LINE 使用者（或原名稱為 `LINE 病患 (...)`）訊息時，自動呼叫 `GET https://api.line.me/v2/bot/profile/{userId}` 寫入真實顯示名稱，並於失敗時優雅降級不影響主流程。
+  2. **非文字訊息友善引導（LINE + FB 雙平台）**：支援處理 `sticker`、`image`、`video`、`audio`、`file`、`location` 訊息，於收件匣清楚標註（如 `【傳送了一張貼圖】`、`【傳送了一張圖片】`）；AI 服務中時透過免費 `replyToken` 回覆醫療安全純文字引導（圖片／影片特別提醒口腔患部照宜由專業人員確認），真人接管中則維持靜音。
+- **異動檔案**：`backend/app/services/channels.py`、`backend/app/services/chat_service.py`、`backend/app/routers/webhooks.py`、`frontend/functions/api/[[path]].ts`、`HANDOFF.md`。
 
 ### v1.7 — 2026-12-08｜GitHub 開源／備份上架前資安脫敏與 Ignore 強化
 - **改動項目**：
